@@ -1,5 +1,7 @@
 # Setup guide: VM Guard on your VM
 
+To try it on your own computer first, see the [local setup](local-setup.md).
+
 The server runs on the VM and reads the projects there. Claude Code reaches it at an HTTPS address, through a
 Cloudflare tunnel. People sign in with Google, and only emails on your list get in.
 

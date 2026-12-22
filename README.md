@@ -9,9 +9,10 @@ project code. Suggested commands are text, for a person to review and run.
 
 ## Use it
 
-On the VM, for you and your team: follow the [setup guide](docs/setup-guide.md).
+- **On your own computer**, to try it first: [local setup](docs/local-setup.md).
+- **On the VM**, for you and your team: [VM setup guide](docs/setup-guide.md).
 
-On this computer, for projects in a local folder:
+The shortest way to try it, with projects in a local folder:
 
 ```
 claude mcp add vm-guard --env VM_GUARD_PROJECTS_DIR=/path/to/projects -- uv run --directory /path/to/vm-guard-mcp vm-guard-mcp
@@ -33,6 +34,30 @@ Each package gets up to two suggestions:
 
 - `patch_version`: the smallest update on the same major version that fixes the most. Below 1.0, "major" means the minor version.
 - `required_upgrade`: the lowest newer major version that fixes more. It appears only when the patch version isn't enough.
+
+## What needs attention first
+
+Each vulnerable package gets an `attention` score from 1 to 10, a rank in its app, a level and the reasons.
+`needs_attention_first` lists the 10 most urgent packages of all apps of a project together, with one row for
+a package that several apps use in the same version.
+
+| Part of the score | Points |
+|---|---|
+| Severity | critical 7, high 5, moderate 3, low 1, unknown 5 |
+| Chance of attack in 30 days (EPSS) | 0 to 2: 2 × the square root of the chance |
+| Not marked as development only | 1 |
+| Used in attacks (CISA KEV) | The score becomes 10, or 9.5 for development only. All others stop at 9.4 |
+
+| Score | Level |
+|---|---|
+| 8 to 10 | fix now |
+| 6 to 7.9 | fix soon |
+| 4 to 5.9 | plan a fix |
+| 1 to 3.9 | low |
+
+A package gets the score of its most urgent advisory, named in `because_of`. The score doesn't know how a project uses
+a package, so it is an order to work in, not proof that an attack is possible. The points are in
+[`attention.py`](src/vm_guard_mcp/attention.py).
 
 ## Where the answers come from
 
