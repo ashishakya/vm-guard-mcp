@@ -14,6 +14,7 @@ import pytest
 from test_projects import COMPOSER_JSON, COMPOSER_LOCK, NPM_V3, PACKAGE_JSON, write
 
 import vm_guard_mcp
+from vm_guard_mcp.attention import attention
 from vm_guard_mcp.lookups import Lookups
 from vm_guard_mcp.projects import Projects
 from vm_guard_mcp.scanner import ScanError, Scanner
@@ -118,6 +119,43 @@ def test_npm(scanner):
     assert found["next"]["advisories"][0]["exploited_in_attacks"] is True
     assert found["next"]["advisories"][0]["chance_of_exploitation_30_days"] == 0.5
     assert "No released version fixes this" in found["lodash"]["note"]
+
+
+@pytest.mark.parametrize("known, score, level", [
+    (("low", True, None), 10, "fix now"), (("low", True, None, True), 9.5, "fix now"), (("critical", False, 1.0), 9.4, "fix now"),
+    (("critical", False, 0.0), 8, "fix now"), (("critical", False, 0.01, True), 7.2, "fix soon"), (("high", False, 0.25), 7, "fix soon"),
+    (("unknown", None, None), 6, "fix soon"), (("high", False, None, True), 5, "plan a fix"), (("low", False, 0.0, True), 1, "low"),
+])
+def test_attention_score(known, score, level):
+    found = attention(*known)
+    assert (found.score, found.level) == (score, level)
+
+
+def test_attention_in_results(scanner, sources):
+    report = scanner.scan_project("site")
+    first, second = report["apps"][0]["findings"]
+    assert first["attention"]["rank"] == 1 and first["attention"]["score"] == 10 and first["attention"]["because_of"] == "GHSA-cccc-cccc-cccc"
+    assert "used in attacks" in first["attention"]["why"] and second["attention"]["rank"] == 2 and second["attention"]["score"] < 10
+    assert [(row["rank"], row["package"]) for row in report["needs_attention_first"]] == [(1, "next"), (2, "lodash")]
+    assert report["needs_attention_first"][0]["move_to"] == "14.2.0"
+    assert scanner.suggest_upgrades("site")["apps"][0]["suggestions"][0]["attention"] == first["attention"]
+    summary = scanner.scan_all()["apps"][0]
+    assert summary["highest_score"] == 10 and "score 10.0, fix now" in summary["most_urgent"][0]
+    assert scanner.get_advisory("GHSA-cccc-cccc-cccc")["attention"]["score"] == 10
+
+
+def test_a_package_in_several_apps_gets_one_row(scanner, tmp_path):
+    write(tmp_path / "site" / "admin", package_json=PACKAGE_JSON, package__lock_json=NPM_V3)
+    report = scanner.scan_project("site")
+    assert len(report["apps"]) == 2
+    assert [(row["package"], row["apps"]) for row in report["needs_attention_first"]] == [
+        ("next", ["site", "site/admin"]), ("lodash", ["site", "site/admin"])]
+
+
+def test_unknown_attacks_are_not_shown_as_no_attacks(scanner, sources):
+    sources.down = {"www.cisa.gov", "api.first.org"}
+    why = findings(scanner, "site")["next"]["attention"]["why"]
+    assert "not known whether it is used in attacks" in why and "chance of attack in 30 days is unknown" in why
 
 
 def test_suggestions_are_text_with_a_warning(scanner):

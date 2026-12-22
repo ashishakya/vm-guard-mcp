@@ -7,6 +7,7 @@ from datetime import date
 from typing import Any
 
 from .advisories import SEVERITIES, Advisory, Target, fixed_in, severity, targets, without_duplicates
+from .attention import Attention, attention
 from .lockfiles import Dependencies, Package
 from .lookups import LookupFailed, Lookups, Releases
 from .projects import App, Projects
@@ -15,6 +16,7 @@ from .versions import COMPOSER, NPM, parse
 FRAMEWORKS = {(COMPOSER, "laravel/framework"): ("Laravel", "laravel"), (NPM, "next"): ("Next.js", "nextjs")}
 MAX_ADVISORIES = 10
 MAX_UNCHECKED = 30
+MAX_FIRST = 10
 NOT_RUN = "Suggestions only: nothing was changed or run. A person should review and run any command."
 
 
@@ -30,7 +32,9 @@ class Finding:
     manager: str
     advisories: list[Advisory]
     exploited: set[str] = field(default_factory=set)  # CVE ids
+    exploited_known: bool = True  # False when the list of attacks could not be loaded
     likelihood: dict[str, float] = field(default_factory=dict)
+    rank: int = 0  # 1 is the most urgent in its app
     patch: Target | None = None
     upgrade: Target | None = None
     releases: Releases | None = None
@@ -39,14 +43,26 @@ class Finding:
     def worst(self) -> str:
         return min((a.severity for a in self.advisories), key=SEVERITIES.index)
 
+    def chance(self, advisory: Advisory) -> float | None:
+        return max((self.likelihood[cve] for cve in advisory.cves if cve in self.likelihood), default=None)
+
+    def attention_for(self, advisory: Advisory) -> Attention:
+        exploited = bool(self.exploited & set(advisory.cves)) if self.exploited_known else None
+        return attention(advisory.severity, exploited, self.chance(advisory), self.package.dev)
+
     @property
-    def highest_likelihood(self) -> float:
-        return max((self.likelihood.get(cve, 0.0) for a in self.advisories for cve in a.cves), default=0.0)
+    def most_urgent(self) -> Advisory:
+        return min(self.advisories, key=lambda a: (-self.attention_for(a).score, SEVERITIES.index(a.severity), a.id))
+
+    @property
+    def attention(self) -> Attention:
+        """A package needs as much attention as its most urgent advisory."""
+        return self.attention_for(self.most_urgent)
 
     def order(self) -> tuple[Any, ...]:
-        """Most urgent first."""
+        """Most urgent first. With the same score, the package with more problems."""
         package = self.package
-        return (not self.exploited, SEVERITIES.index(self.worst), package.dev, -self.highest_likelihood, package.name, package.version)
+        return (-self.attention.score, SEVERITIES.index(self.worst), -len(self.advisories), package.name, package.version)
 
 
 @dataclass
@@ -81,7 +97,7 @@ class Scanner:
 
     def scan_all(self, include_dev: bool = True) -> dict[str, Any]:
         results, warnings = self._scan(None, include_dev)
-        results.sort(key=lambda r: (r.findings[0].order() if r.findings else (True, 9), r.app.path))
+        results.sort(key=lambda r: (r.findings[0].order() if r.findings else (1,), r.app.path))
         rows = []
         for result in results:
             rows.append(_clean({
@@ -90,9 +106,11 @@ class Scanner:
                 "status": _status(result),
                 "vulnerable_packages": len(result.findings),
                 "by_worst_severity": _count(finding.worst for finding in result.findings),
+                "highest_score": result.findings[0].attention.score if result.findings else None,
+                "by_attention": _levels(result.findings),
                 "exploited_in_attacks": sorted({f.package.name for f in result.findings if f.exploited}),
                 "most_urgent": [
-                    f"{f.package.name} {f.package.version} ({f.worst}{', development only' if f.package.dev else ''})"
+                    f"{f.package.name} {f.package.version} (score {f.attention.score}, {f.attention.level}, {f.worst}{', development only' if f.package.dev else ''})"
                     for f in result.findings[:5]
                 ],
                 "packages_checked": result.checked,
@@ -106,6 +124,7 @@ class Scanner:
         results, warnings = self._scan(project, include_dev)
         return _clean({
             "project": project,
+            "needs_attention_first": _first(results),
             "apps": [self._report(result, min_severity, limit) for result in results],
             "note": None if results else "No composer.json or package.json was found, so nothing was checked.",
             "warnings": warnings,
@@ -127,6 +146,7 @@ class Scanner:
         return _clean({
             "project": project,
             "important": NOT_RUN,
+            "needs_attention_first": _first(results),
             "apps": apps,
             "note": None if results else "No composer.json or package.json was found, so nothing was checked.",
             "warnings": warnings,
@@ -154,6 +174,7 @@ class Scanner:
                 "aliases": advisory.aliases,
                 "summary": found.get("title"),
                 "severity": advisory.severity,
+                "attention": _alone(advisory.severity, exploited, likelihood, advisory.cves),
                 "published": str(found.get("reportedAt") or "")[:10],
                 "exploited_in_attacks": None if exploited is None else bool(exploited & set(advisory.cves)),
                 "chance_of_exploitation_30_days": max(likelihood.values(), default=None),
@@ -172,6 +193,7 @@ class Scanner:
             "withdrawn": record.get("withdrawn"),
             "summary": record.get("summary"),
             "severity": severity(record),
+            "attention": _alone(severity(record), exploited, likelihood, cves),
             "cvss": [s.get("score") for s in record.get("severity") or []],
             "published": str(record.get("published") or "")[:10],
             "exploited_in_attacks": None if exploited is None else bool(exploited & set(cves)),
@@ -247,8 +269,11 @@ class Scanner:
         for result in results:
             for finding in result.findings:
                 finding.exploited = {c for a in finding.advisories for c in a.cves} & (exploited or set())
+                finding.exploited_known = exploited is not None
                 finding.likelihood = likelihood
             result.findings.sort(key=Finding.order)
+            for rank, finding in enumerate(result.findings, 1):
+                finding.rank = rank
         return results, warnings
 
     def _finding(
@@ -327,6 +352,7 @@ class Scanner:
             "packages_checked": result.checked,
             "vulnerable_packages": len(result.findings),
             "by_worst_severity": _count(finding.worst for finding in result.findings),
+            "by_attention": _levels(result.findings),
             "findings": [_details(finding) for finding in matching[:limit]],
             "more_not_shown": max(0, len(matching) - limit),
             "below_min_severity": len(result.findings) - len(matching),
@@ -369,24 +395,64 @@ def _where(package: Package) -> dict[str, Any]:
 
 
 def _details(finding: Finding) -> dict[str, Any]:
-    advisories = sorted(finding.advisories, key=lambda a: (not finding.exploited & set(a.cves), SEVERITIES.index(a.severity), a.id))
+    advisories = sorted(finding.advisories, key=lambda a: (-finding.attention_for(a).score, SEVERITIES.index(a.severity), a.id))
     return _clean({
         **_where(finding.package),
+        "attention": _attention(finding),
         "severity": finding.worst,
         "advisories": [
             _clean({
                 "id": a.id,
+                "score": finding.attention_for(a).score,
                 "cve": a.cves[0] if a.cves else None,
                 "severity": a.severity,
                 "summary": a.summary,
                 "exploited_in_attacks": bool(finding.exploited & set(a.cves)) or None,
-                "chance_of_exploitation_30_days": max((finding.likelihood[c] for c in a.cves if c in finding.likelihood), default=None),
+                "chance_of_exploitation_30_days": finding.chance(a),
             })
             for a in advisories[:MAX_ADVISORIES]
         ],
         "advisories_total": len(advisories),
         **_versions(finding),
     })
+
+
+def _attention(finding: Finding) -> dict[str, Any]:
+    return {**finding.attention.show(finding.rank), "because_of": finding.most_urgent.id}
+
+
+def _alone(level: str, exploited: set[str] | None, likelihood: dict[str, float], cves: list[str]) -> dict[str, Any]:
+    """For an advisory without a project, so it is not known whether the package is for development only."""
+    used = None if exploited is None else bool(exploited & set(cves))
+    found = attention(level, used, max(likelihood.values(), default=None)).show()
+    return {**found, "why": found["why"][:-1], "note": "Counted as used in production. In a scan, development only packages score lower."}
+
+
+def _first(results: list[Result]) -> list[dict[str, Any]]:
+    """The most urgent packages of all apps together, in short."""
+    pairs = sorted(((f, r.app.path) for r in results for f in r.findings), key=lambda pair: (pair[0].order(), pair[1]))
+    same: dict[tuple[str, str, str], list[tuple[Finding, str]]] = {}
+    for finding, app in pairs:  # a package that several apps use gets one row
+        same.setdefault((finding.package.ecosystem, finding.package.name, finding.package.version), []).append((finding, app))
+    rows = []
+    for rank, group in enumerate(list(same.values())[:MAX_FIRST], 1):
+        finding = group[0][0]
+        target = finding.upgrade or finding.patch
+        rows.append(_clean({
+            "rank": rank,
+            "score": finding.attention.score,
+            "level": finding.attention.level,
+            "package": finding.package.name,
+            "installed": finding.package.version,
+            "apps": list(dict.fromkeys(app for _, app in group)),
+            "problem": finding.most_urgent.summary,
+            "move_to": target.release.text.removeprefix("v") if target else None,
+        }))
+    return rows
+
+
+def _levels(findings: list[Finding]) -> dict[str, int]:
+    return dict(Counter(finding.attention.level for finding in findings))  # findings are sorted, so the levels are too
 
 
 def _versions(finding: Finding) -> dict[str, Any]:
@@ -419,7 +485,7 @@ def _versions(finding: Finding) -> dict[str, Any]:
 
 def _suggestion(finding: Finding) -> dict[str, Any]:
     package = finding.package
-    row = {**_where(package), "severity": finding.worst, "exploited_in_attacks": bool(finding.exploited) or None, **_versions(finding)}
+    row = {**_where(package), "attention": _attention(finding), "severity": finding.worst, "exploited_in_attacks": bool(finding.exploited) or None, **_versions(finding)}
     for key, target in (("patch_version", finding.patch), ("required_upgrade", finding.upgrade)):
         if target and package.direct:
             row[key]["command"] = _command(finding, target)
