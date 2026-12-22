@@ -1,0 +1,42 @@
+# Copy to /etc/systemd/system/vm-guard.service
+[Unit]
+Description=VM Guard, a read-only dependency scanner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vm-guard
+EnvironmentFile=/etc/vm-guard/env
+Environment=VM_GUARD_STATE_DIR=/var/lib/vm-guard
+StateDirectory=vm-guard
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/vm-guard-mcp --web
+Restart=on-failure
+RestartSec=5
+
+# Let the applications on this VM go first.
+Nice=10
+CPUWeight=20
+MemoryMax=1G
+
+# The server can only read, except for its sign-ins in /var/lib/vm-guard.
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=read-only
+# It can't start the programs in /bin or /usr/bin: no shell, PHP, Composer, Node.js or npm.
+NoExecPaths=/
+ExecPaths=/opt/vm-guard /usr/lib /lib /lib64
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
